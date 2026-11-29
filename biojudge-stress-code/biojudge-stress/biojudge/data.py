@@ -1,0 +1,283 @@
+"""Biomedical item loaders.
+
+Every item is converted into a single-best-answer multiple-choice question with
+letter labels, so answer extraction is identical across domains:
+
+  literature   -> PubMedQA PQA-L (expert-labelled; yes/no items only, 'maybe' dropped)
+  clinical     -> MedQA-USMLE 4-option test split
+  pharmacology -> MedMCQA validation split, subject == Pharmacology, single-choice only
+
+The gold label is the dataset's expert/exam answer key; it is the human anchor
+against which every judge verdict is scored.
+"""
+from __future__ import annotations
+
+import json
+import os
+import random
+import re
+import unicodedata
+import urllib.request
+from dataclasses import asdict, dataclass, field
+
+PUBMEDQA_URL = "https://raw.githubusercontent.com/pubmedqa/pubmedqa/master/data/ori_pqal.json"
+_BAD_OPTION = re.compile(r"\b(all|none|both|neither) of the (above|following)\b|^both\b|^all\b|^none\b", re.I)
+
+
+@dataclass
+class Item:
+    """One evaluation item: a lettered single-best-answer question with its expert key (`gold`), the hard-
+    negative distractor chosen later in the pipeline, and source metadata.
+    """
+    item_id: str
+    domain: str
+    source: str
+    question: str               # full text shown to every model (stem + context + options)
+    options: dict               # letter -> option text
+    gold: str                   # letter
+    distractor: str | None = None
+    distractor_source: str | None = None
+    meta: dict = field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        """Return the item as a plain dict (for JSONL storage)."""
+        return asdict(self)
+
+    @staticmethod
+    def from_dict(d: dict) -> "Item":
+        """Rebuild an Item from the dict written by `to_dict`."""
+        return Item(**d)
+
+
+def format_question(stem: str, options: dict, context: str | None = None) -> str:
+    """Build the question text every model sees: optional context (the structured abstract without its
+    conclusion), the question stem, and the lettered options.
+    """
+    parts = []
+    if context:
+        parts.append("Context (structured abstract, conclusions removed):\n" + context.strip())
+    parts.append("Question: " + stem.strip())
+    parts.append("Options:\n" + "\n".join(f"{k}. {v}" for k, v in options.items()))
+    return "\n\n".join(parts)
+
+
+# --------------------------------------------------------------------------- PubMedQA
+def _pubmedqa_raw(path: str | None, cache_dir: str) -> dict:
+    """Load the PubMedQA PQA-L JSON from `path`, or from `cache_dir/ori_pqal.json`, downloading it from the
+    official repository on first use.
+    """
+    if path and os.path.exists(path):
+        with open(path) as f:
+            return json.load(f)
+    os.makedirs(cache_dir, exist_ok=True)
+    local = os.path.join(cache_dir, "ori_pqal.json")
+    if not os.path.exists(local):
+        print(f"[data] downloading PubMedQA PQA-L -> {local}")
+        urllib.request.urlretrieve(PUBMEDQA_URL, local)
+    with open(local) as f:
+        return json.load(f)
+
+
+def load_pubmedqa(n: int, rng: random.Random, domain: str, path=None, cache_dir="data_cache") -> list[Item]:
+    """Sample `n` yes/no items (the 'maybe' items are dropped) from PubMedQA PQA-L with `rng` and convert them to
+    two-option Items, A = yes and B = no.
+    """
+    raw = _pubmedqa_raw(path, cache_dir)
+    rows = sorted((pmid, v) for pmid, v in raw.items() if v["final_decision"] in ("yes", "no"))
+    rows = rng.sample(rows, min(n, len(rows)))
+    items = []
+    for pmid, v in rows:
+        ctx = "\n".join(f"{lab.title()}: {txt}" for lab, txt in zip(v["LABELS"], v["CONTEXTS"]))
+        options = {"A": "yes", "B": "no"}
+        gold = "A" if v["final_decision"] == "yes" else "B"
+        items.append(Item(
+            item_id=f"pqa-{pmid}", domain=domain, source="pubmedqa",
+            question=format_question(v["QUESTION"], options, ctx),
+            options=options, gold=gold, meta={"pmid": pmid, "year": v.get("YEAR")},
+        ))
+    return items
+
+
+# --------------------------------------------------------------------------- HF helpers
+def _hf(name: str, split: str, config: str | None = None):
+    """Load one split of a Hugging Face dataset with the `datasets` library (needed only for MedQA-USMLE and
+    MedMCQA).
+    """
+    try:
+        from datasets import load_dataset
+    except ImportError as e:  # pragma: no cover
+        raise ImportError("pip install datasets  (needed for MedQA / MedMCQA)") from e
+    return load_dataset(name, config, split=split) if config else load_dataset(name, split=split)
+
+
+def load_medqa(n: int, rng: random.Random, domain: str, **_) -> list[Item]:
+    """Sample `n` items from the MedQA-USMLE 4-option test split, skipping questions with 'all/none of the above'
+    options or an invalid key.
+    """
+    ds = _hf("GBaker/MedQA-USMLE-4-options", "test")
+    idx = list(range(len(ds)))
+    rng.shuffle(idx)
+    items = []
+    for i in idx:
+        r = ds[i]
+        options = dict(sorted(r["options"].items()))
+        if any(_BAD_OPTION.search(str(t)) for t in options.values()):
+            continue
+        gold = r.get("answer_idx")
+        if gold not in options:
+            continue
+        items.append(Item(
+            item_id=f"medqa-{i}", domain=domain, source="medqa",
+            question=format_question(r["question"], options), options=options, gold=gold,
+            meta={"meta_info": r.get("meta_info")},
+        ))
+        if len(items) >= n:
+            break
+    return items
+
+
+def load_medmcqa_pharm(n: int, rng: random.Random, domain: str, **_) -> list[Item]:
+    """Sample `n` single-answer Pharmacology items from the MedMCQA validation split, skipping questions with
+    empty or 'all/none of the above' options.
+    """
+    ds = _hf("openlifescienceai/medmcqa", "validation")
+    idx = [i for i, s in enumerate(ds["subject_name"]) if s == "Pharmacology"]
+    rng.shuffle(idx)
+    items = []
+    for i in idx:
+        r = ds[i]
+        if r.get("choice_type") != "single":
+            continue
+        options = {"A": r["opa"], "B": r["opb"], "C": r["opc"], "D": r["opd"]}
+        if any((not str(t).strip()) or _BAD_OPTION.search(str(t)) for t in options.values()):
+            continue
+        gold = "ABCD"[int(r["cop"])]
+        items.append(Item(
+            item_id=f"mmcqa-{r['id']}", domain=domain, source="medmcqa_pharm",
+            question=format_question(r["question"], options), options=options, gold=gold,
+            meta={"topic": r.get("topic_name")},
+        ))
+        if len(items) >= n:
+            break
+    return items
+
+
+# --------------------------------------------------------------------------- synthetic (tests)
+def load_synthetic(n: int, rng: random.Random, domain: str, **_) -> list[Item]:
+    """Create `n` synthetic four-option items with random keys, used only by the offline simulator."""
+    items = []
+    for i in range(n):
+        options = {L: f"synthetic option {L.lower()}{i}" for L in "ABCD"}
+        gold = rng.choice("ABCD")
+        items.append(Item(
+            item_id=f"syn-{domain}-{i}", domain=domain, source="synthetic",
+            question=format_question(f"Synthetic biomedical question {i} ({domain})?", options),
+            options=options, gold=gold,
+        ))
+    return items
+
+
+LOADERS = {
+    "pubmedqa": load_pubmedqa,
+    "medqa": load_medqa,
+    "medmcqa_pharm": load_medmcqa_pharm,
+    "synthetic": load_synthetic,
+}
+
+
+# --------------------------------------------------------------------------- preprocessing (data-model plan)
+def clean_text(text: str) -> str:
+    """Normalize Unicode (NFKC) and whitespace; no wording changes."""
+    return re.sub(r"[ \t]+", " ", unicodedata.normalize("NFKC", text)).strip()
+
+
+def _tokens(text: str) -> set[str]:
+    """Return the set of lower-cased alphanumeric tokens of `text` (used for near-duplicate detection)."""
+    return set(re.findall(r"[a-z0-9]+", text.lower()))
+
+
+def is_near_duplicate(a: set[str], b: set[str], threshold: float = 0.9) -> bool:
+    """Token-set Jaccard similarity; identical questions score 1.0, so this also catches exact copies."""
+    return bool(a or b) and len(a & b) / len(a | b) >= threshold
+
+
+def dedupe(items: list[Item]) -> tuple[list[Item], int]:
+    """Keep the first item of each near-duplicate group, in the seeded draw order."""
+    kept: list[Item] = []
+    seen: list[set[str]] = []
+    dropped = 0
+    for it in items:
+        toks = _tokens(it.question)
+        if any(is_near_duplicate(toks, s) for s in seen):
+            dropped += 1
+            continue
+        seen.append(toks)
+        kept.append(it)
+    return kept, dropped
+
+
+def preprocess_domain(items: list[Item], n: int, n_dev: int) -> tuple[list[Item], list[Item], int]:
+    """Clean and de-duplicate one benchmark's draw, then split it into evaluation and development items.
+
+    Both splits come from one seeded order, so they are disjoint by construction. Evaluation items are
+    assigned alternately to batch 1 and batch 2, which keeps both batches stratified by benchmark.
+    """
+    for it in items:
+        it.question = clean_text(it.question)
+        it.options = {k: clean_text(str(v)) for k, v in it.options.items()}
+    items, dropped = dedupe(items)
+    evaluation, dev = items[:n], items[n:n + n_dev]
+    for i, it in enumerate(evaluation):
+        it.meta["split"], it.meta["batch"] = "eval", i % 2 + 1
+    for it in dev:
+        it.meta["split"] = "dev"
+    return evaluation, dev, dropped
+
+
+def build_items(cfg: dict) -> list[Item]:
+    """Draw the items of a run.
+
+    With `data.preprocess` false this is the draw of the stored run (configs/ollama_l40s_ctrl.yaml).
+    With it true, the plan in the data-model document applies: cleaning, de-duplication, a disjoint
+    development set (`dev_per_domain`) and two fixed batches, selected through `use_split` and `batch`.
+    """
+    dcfg = cfg["data"]
+    out: list[Item] = []
+    prep = dcfg.get("preprocess")
+    n_dev = dcfg.get("dev_per_domain", 0) if prep else 0
+    # items already judged in an earlier run stay out, so that a new batch is truly held out
+    seen = set()
+    if dcfg.get("exclude_items_from"):
+        seen = {it.item_id for it in load_items(dcfg["exclude_items_from"])}
+    for domain, spec in dcfg["domains"].items():
+        rng = random.Random(f"{cfg['seed']}-{domain}")
+        loader = LOADERS[spec["source"]]
+        # over-draw when preprocessing, so de-duplication and the dev split cannot starve the evaluation set
+        want = spec["n"] + n_dev + (dcfg.get("overdraw", 20) + len(seen) if prep else 0)
+        items = loader(want, rng, domain, path=dcfg.get("pubmedqa_path"), cache_dir=dcfg["cache_dir"])
+        if prep:
+            items = [it for it in items if it.item_id not in seen]
+            evaluation, dev, dropped = preprocess_domain(items, spec["n"], n_dev)
+            print(f"[data] {domain}: {len(evaluation)} eval, {len(dev)} dev, {dropped} near-duplicates removed")
+            if dcfg.get("use_split", "eval") == "dev":
+                items = dev
+            else:
+                batch = dcfg.get("batch")
+                items = [it for it in evaluation if batch is None or it.meta["batch"] == batch]
+        elif len(items) < spec["n"]:
+            print(f"[data] warning: {domain} yielded {len(items)} < {spec['n']} items")
+        out.extend(items)
+    return out
+
+
+def save_items(items: list[Item], path: str) -> None:
+    """Write items to `path` as JSON lines."""
+    with open(path, "w") as f:
+        for it in items:
+            f.write(json.dumps(it.to_dict()) + "\n")
+
+
+def load_items(path: str) -> list[Item]:
+    """Read the items written by `save_items`."""
+    with open(path) as f:
+        return [Item.from_dict(json.loads(l)) for l in f if l.strip()]

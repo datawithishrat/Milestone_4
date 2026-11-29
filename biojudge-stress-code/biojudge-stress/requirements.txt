@@ -1,0 +1,20 @@
+# Exact versions used to produce and re-verify the reported results.
+# Tested with Python 3.12.13 (Linux, Debian 13) and Python 3.12.7 (Windows 11).
+#
+# Analysis, figures and tables (no GPU needed)
+numpy==2.5.3
+pandas==3.0.6
+scipy==1.18.1
+statsmodels==0.15.0
+matplotlib==3.11.2
+pyyaml==6.0.3
+# Building the Word report (scripts/build_m3_docx.py)
+python-docx==1.2.0
+pymupdf==1.28.2
+# Calling models (only needed to run models again; Ollama serves an OpenAI-compatible API)
+openai==3.19.2
+anthropic==1.8.0
+# Drawing items afresh (MedQA-USMLE and MedMCQA are fetched from Hugging Face on first use)
+datasets==5.0.1
+# Offline tests
+pytest==9.1.1
